@@ -10,6 +10,13 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import regionbuild
 
+# --- street planner (optional; see streetsapi.py) ---
+try:
+    import streetsapi as STREETS
+except Exception as _e:
+    STREETS = None
+    print("street planner off:", _e, flush=True)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8080"))
@@ -484,7 +491,15 @@ class H(BaseHTTPRequestHandler):
 
     def authed(self):
         m = re.search(r"rp_session=([^;]+)", self.headers.get("Cookie", ""))
-        return bool(m and valid_cookie(m.group(1)))
+        if m and valid_cookie(m.group(1)):
+            return True
+        # read-only data access for chats: GET of the density and heat files with the warroom token
+        a = self.headers.get("Authorization", "")
+        if (a.startswith("Bearer ") and self.command == "GET"
+                and urllib.parse.urlparse(self.path).path in ("/api/density", "/api/heat")
+                and hmac.compare_digest(a[7:].strip().encode(), TOKEN.encode())):
+            return True
+        return False
 
     def send(self, code, body, ctype="application/json", extra=None, gz=True):
         if isinstance(body, (dict, list)):
@@ -548,6 +563,16 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/heat":
                 mt, rows = heat_rows()
                 return self.send(200, {"at": mt and time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mt)), "rows": rows})
+            if path in ("/streets", "/streets.html"):
+                return self.send(200, open(os.path.join(HERE, "static", "streets.html"), "rb").read(), "text/html; charset=utf-8")
+            if path == "/api/streets/driven_cells":
+                if STREETS is None:
+                    return self.send(200, {"rows": []})
+                _q = urllib.parse.parse_qs(u.query)
+                _bb = tuple(float(_q[k][0]) for k in ("s", "w", "n", "e"))
+                return self.send(200, {"rows": STREETS.driven_cells(_bb, float((_q.get("cool") or ["14"])[0]))})
+            if path == "/api/streets/status":
+                return self.send(200, STREETS.status() if STREETS else {"ok": False})
             if path == "/api/density":
                 mt, rows = density_rows()
                 return self.send(200, {"at": mt and time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mt)), "rows": rows})
@@ -603,6 +628,10 @@ class H(BaseHTTPRequestHandler):
                 radius = max(10, min(50, float(d.get("radius") or 40)))
                 ok = start_build(name, lat, lon, radius)
                 return self.send(200 if ok else 409, {"started": ok, "build": BUILD})
+            if path == "/api/streets/plan":
+                if STREETS is None:
+                    return self.send(503, {"error": "The street planner is not installed (numpy or the street modules failed to load)."})
+                return self.send(200, STREETS.plan(json.loads(self.body(2000000) or b"{}"), STREETS_CTX))
             if path == "/api/heat":
                 raw = self.body()
                 head = raw[:2000].decode("utf-8", "ignore").splitlines()[0].lower() if raw else ""
@@ -633,6 +662,9 @@ class H(BaseHTTPRequestHandler):
             traceback.print_exc()
             return self.send(500, {"error": str(e)})
 
+
+
+STREETS_CTX = {"get_state": lambda: get_state(), "heat_rows": lambda: heat_rows(), "density_rows": lambda: density_rows(), "flips": FLIPS}
 
 if __name__ == "__main__":
     threading.Thread(target=poll_loop, daemon=True).start()
