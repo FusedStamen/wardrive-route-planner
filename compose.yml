@@ -7,9 +7,11 @@ services:
     env_file: .env
     environment:
       - PYTHONDONTWRITEBYTECODE=1
+      - STREETS_DIR=/streets
     volumes:
       - ./data:/data
       - ./app:/app:ro
+      - ${STREETS_HOST:-./streets}:/streets:ro
     ports:
       - "8090:8080"
     networks:
