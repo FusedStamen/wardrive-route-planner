@@ -4,11 +4,11 @@ A private, phone-first route planner for wardriving. You give it a start point, 
 
 It is built for the WatchDogsGo / WDGoWars game and reads live cell state from a self-hosted [warroom](#related-projects) instance. It also uses two optional files built from WiGLE data: your own coverage ("cell heat") and recent network density, which lets it value cells nobody has recorded yet.
 
-It runs as a single small Docker container (Python standard library only, one HTML page with a canvas map). It was written for a Raspberry Pi 5 behind a Cloudflare Tunnel and used from Safari on an iPhone, but nothing in it is specific to that.
+It has two routing engines: a **street engine** that plans on real roads (one-ways, turn restrictions, neighborhood loops, skipping roads you drove recently) and the older **cell planner**, which works from cell to cell and needs no street data. It runs as a single small Docker container (Python and numpy, HTML pages with no build step). It was written for a Raspberry Pi 5 behind a Cloudflare Tunnel and used from Safari on an iPhone, but nothing in it is specific to that.
 
 ## Screenshots
 
-Screenshots use a Tampa area and a generic start address. All gain numbers are estimates.
+Screenshots use a Tampa area and a generic start address. They were taken before the street engine was added, so they show the cell planner. All gain numbers are estimates.
 
 Set a start, a time budget and what matters to you, then plan a route:
 
@@ -50,6 +50,40 @@ Be clear about what has and has not been checked:
 - Address search for start and destination, "use my location", and automatic road-data builds for places you have not been before, including long corridor builds for drives between areas.
 - Unvisited cells (a road but no warroom cell) are included and valued from recent WiGLE density when you provide it, from nearby charted cells when you do not.
 
+## Street planner
+
+Choose **Streets** or **Cells** in the Routing box. Streets mode adds:
+
+- Routes on real roads that respect one-ways, roundabouts and turn restrictions.
+- "Skip roads driven in the last N days", using your own drive history, with an option to allow them at a reduced value.
+- A dead-end setting, so the route does not ask you to U-turn.
+- Turn-by-turn text, a GPX track and a live navigation page at `/streets`.
+
+The estimates and the Roads setting work from the same cell values as the cell planner.
+
+### Set up street data
+
+Street data is built on the host, not in Docker. It is not included in this repository.
+
+1. Install the tools: `python3 -m venv venv && venv/bin/pip install numpy scipy osmium`
+2. Build the states you drive in: `venv/bin/python tools/streets_build.py --out ~/streets --states massachusetts`. Each state is downloaded from Geofabrik, processed and deleted, and finished states are skipped. `--all-us` builds everything (about 1 hour 50 minutes and a few GB on a Pi 5). `--status` shows progress.
+3. Add `STREETS_HOST=/home/youruser/streets` to `.env` (full path), then `docker compose up -d --build`.
+
+Build the tiles before you use Streets mode. Until there are tiles, pick **Cells** in the Routing box.
+
+Outside the US, use `--pbf some-extract.osm.pbf --name yourregion` with a Geofabrik extract.
+
+### Driven roads (optional)
+
+The skip-driven-roads setting needs a catalog built from the GPS cache of [explored-map](https://github.com/FusedStamen/explored-map). Without it, every street counts as undriven.
+
+```
+venv/bin/python app/streets_catalog.py --streets ~/streets --cache ~/explored/data/gps_cache
+PYTHON=$PWD/venv/bin/python bash tools/streets_cron.sh install
+```
+
+The second line refreshes the catalog every 30 minutes.
+
 ## Requirements
 
 - A Docker host (tested on a Raspberry Pi 5, 8 GB).
@@ -82,6 +116,8 @@ Change the password later with `bash setpassword.sh`.
 | `SECRET` | no | Signs the login cookie; defaults to the password. `install.sh` generates one |
 | `OSRM_URL` | no | Routing server, default `https://router.project-osrm.org` |
 | `OSRM_WORKERS` | no | Parallel routing requests, default 8 |
+| `STREETS_HOST` | no | Host folder with street tiles, full path (default `./streets`) |
+| `STREETS_DIR` | no | Where the container sees it, set in `compose.yml` (`/streets`) |
 | `PORT`, `DATA_DIR` | no | Set by the Dockerfile (8080, `/data`) |
 
 See `.env.example`. `.env` is ignored by git.
@@ -120,7 +156,7 @@ Both are uploaded in the page (each has its own card) or copied into `data/`. Fo
 `app/` is mounted into the container read-only and live.
 
 - Page-only changes (`app/static/index.html`): reload the browser.
-- Server changes (`app/server.py`, `app/regionbuild.py`): `docker compose restart`, but never while an area build is running.
+- Server changes (`app/server.py`, `app/regionbuild.py`, `app/street*.py`): `docker compose restart`, but never while an area build is running.
 - First install, `Dockerfile` or `compose.yml` changes: `docker compose up -d --build`.
 
 `data/` is kept between updates.
@@ -132,6 +168,7 @@ Both are uploaded in the page (each has its own card) or copied into `data/`. Fo
 - This is a single-user design with one shared password. Do not expose it without HTTPS.
 - Your drives and coverage live in `data/` (`regions/`, `flips.json`, the two CSV files). `.gitignore` excludes `data/` and `app/seed/`. Packs can contain "Home" and "Office" points, so do not commit them.
 - The warroom token is read-only and stays on the server.
+- A `GET` of `/api/density` or `/api/heat` is also accepted with the warroom token as a bearer header, so scripts can read your data files. Anyone who has that token and your address can read them.
 - The Stadia Maps key is stored only in that browser's local storage. It is never sent to the Pi and is not in this repository, so enter it once on each device. Tiles load directly from Stadia in the browser.
 - Settings you change (weights, assumptions, Roads, start) are saved per browser. An old saved value overrides a new default, so press Reset to defaults after an update if a setting looks off.
 - WiGLE data: the heat and density files are built from your own WiGLE account and are for your personal, non-commercial use under WiGLE's license. Do not commit them, share them, or give other people access to a copy that holds your data. Anyone else running the planner should use their own WiGLE account and token.
@@ -149,7 +186,10 @@ Both are uploaded in the page (each has its own card) or copied into `data/`. Fo
 ```
 app/server.py          HTTP server, login, warroom polling, builds, file endpoints
 app/regionbuild.py     road-pack builder (OSRM)
-app/static/index.html  the whole page: optimizer, map, controls
+app/static/index.html  the main page: optimizer, map, controls
+app/static/streets.html  live street navigation
+app/street*.py         street engine
+tools/                 street tile builder and cron helper (run on the host)
 Dockerfile, compose.yml
 install.sh, setpassword.sh
 .env.example
@@ -164,4 +204,4 @@ docs/                  density.md, tuning.md, reference.md
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Street tiles are built from OpenStreetMap data, (c) OpenStreetMap contributors, under the ODbL.
