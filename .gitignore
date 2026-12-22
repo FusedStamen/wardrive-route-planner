@@ -10,3 +10,6 @@ app/seed/
 __pycache__/
 *.pyc
 *.tmp
+# street tiles and driven-road catalog (your drives)
+streets/
+*.npz
