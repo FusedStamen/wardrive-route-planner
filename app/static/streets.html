@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wardrive Street Planner</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#f3f4f1;--card:#fff;--ink:#172126;--mute:#5d6b72;--line:#d9dedb;--accent:#0d6b78;--accent-ink:#fff;--route:#1f5fe0;--warn:#a86a00;--bad:#b3261e;--good:#1d7a45}
+@media (prefers-color-scheme:dark){:root{--bg:#101619;--card:#192226;--ink:#e6ecee;--mute:#94a3a9;--line:#2c393e;--accent:#4fc0d0;--accent-ink:#06191d;--route:#5ba6ff;--warn:#e2a93a;--bad:#f2766d;--good:#58c98a;color-scheme:dark}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:15px;line-height:1.45}
+main{max-width:760px;margin:0 auto;padding:12px;display:flex;flex-direction:column;gap:12px}
+h1{font-size:20px;margin:0}
+h2{font-size:12px;margin:0 0 8px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+.sub{color:var(--mute);font-size:13px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+label{font-size:13px;color:var(--mute);display:flex;flex-direction:column;gap:2px}
+input,select{font:inherit;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);min-width:0}
+input[type=number]{width:90px}
+input[type=checkbox]{width:auto}
+label.chk{flex-direction:row;align-items:center;gap:6px;color:var(--ink)}
+button{font:inherit;padding:10px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button.pri{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+button:disabled{opacity:.5}
+#map{height:46vh;min-height:300px;border-radius:10px;border:1px solid var(--line)}
+body.driving .card:not(#drivecard){display:none}
+body.driving #map{height:68vh}
+#nav{position:sticky;top:0;z-index:5;background:var(--accent);color:var(--accent-ink);border-radius:10px;padding:12px;display:none}
+#nav .big{font-size:22px;font-weight:700}
+#nav .small{font-size:13px;opacity:.9}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px}
+.stat{background:var(--bg);border-radius:8px;padding:8px}
+.stat b{display:block;font-size:18px}
+.err{color:var(--bad)}.ok{color:var(--good)}
+ol{margin:0;padding-left:20px;max-height:260px;overflow:auto}
+li.cur{font-weight:700}
+</style>
+</head>
+<body>
+<main>
+<div id="nav"><div class="big" id="navtext"></div><div class="small" id="navsub"></div></div>
+<div class="card">
+  <h1>Street planner</h1>
+  <div class="sub" id="info">Checking street data...</div>
+</div>
+
+<div class="card">
+  <h2>Plan</h2>
+  <div class="row">
+    <label>Start<select id="startmode"><option value="gps">My location</option><option value="addr">Address / place</option></select></label>
+    <label id="addrwrap" style="display:none;flex:1">Place<input id="addr" placeholder="City, state or street address"></label>
+    <label>Minutes<input type="number" id="budget" min="10" max="360" step="5" value="60"></label>
+    <label>End<select id="endmode"><option value="round">Back at start</option><option value="open">Anywhere (open)</option><option value="point">At a place</option></select></label>
+    <label id="endwrap" style="display:none;flex:1">End place<input id="endaddr" placeholder="City, state or address"></label>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label>Cooldown (days)<input type="number" id="cool" min="0" max="365" value="14"></label>
+    <label>Repeat value<input type="number" id="rep" min="0" max="1" step="0.05" value="0.7"></label>
+    <label class="chk"><input type="checkbox" id="allow"> Allow driven roads</label>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <button class="pri" id="go">Plan route</button>
+    <button id="gpx" disabled>Download GPX</button>
+    <button id="drive" disabled>Start driving</button>
+  </div>
+  <div class="sub" id="status" style="margin-top:8px"></div>
+</div>
+
+<div id="map"></div>
+
+<div class="card" id="statscard" style="display:none">
+  <h2>This route</h2>
+  <div class="stats" id="stats"></div>
+</div>
+
+<div class="card" id="drivecard" style="display:none">
+  <h2>Driving</h2>
+  <div class="row">
+    <button id="reroute">Reroute now</button>
+    <button id="stop">End drive</button>
+    <label class="chk"><input type="checkbox" id="voice"> Voice</label>
+    <label class="chk"><input type="checkbox" id="auto" checked> Auto reroute</label>
+    <button id="follow">Show whole route</button>
+  </div>
+  <div class="sub" id="dstatus" style="margin-top:8px"></div>
+</div>
+
+<div class="card" id="stepscard" style="display:none">
+  <h2>Directions</h2>
+  <ol id="steps"></ol>
+</div>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const store={get:k=>{try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+const main=store.get("rp_settings")||{};   // read only: the main planner's weights and estimate settings
+const mine=store.get("rps_settings")||{};
+for(const k of ["budget","cool","rep"]) if(mine[k]!==undefined) $(k).value=mine[k];
+if(mine.endmode) $("endmode").value=mine.endmode;
+$("allow").checked=!!mine.allow;
+const saveMine=()=>store.set("rps_settings",{budget:$("budget").value,cool:$("cool").value,rep:$("rep").value,endmode:$("endmode").value,allow:$("allow").checked});
+
+async function api(path,body){
+  const o=body?{method:"POST",headers:{"Content-Type":"application/json","X-RP":"1"},body:JSON.stringify(body)}:{};
+  const r=await fetch(path,o); let j={}; try{j=await r.json()}catch(e){}
+  if(!r.ok) throw new Error(j.error||("Server error "+r.status));
+  return j;
+}
+const hav=(a,b,c,d)=>{const p=Math.PI/180,x=Math.sin((c-a)*p/2)**2+Math.cos(a*p)*Math.cos(c*p)*Math.sin((d-b)*p/2)**2;return 12742000*Math.asin(Math.sqrt(x))};
+const brg=(a,b,c,d)=>{const p=Math.PI/180,y=Math.sin((d-b)*p)*Math.cos(c*p),x=Math.cos(a*p)*Math.sin(c*p)-Math.sin(a*p)*Math.cos(c*p)*Math.cos((d-b)*p);return (Math.atan2(y,x)/p+360)%360};
+const fmtD=m=>m>=1609?(m/1609.34).toFixed(1)+" mi":Math.round(m*3.281/10)*10+" ft";
+
+/* ---------- map ---------- */
+let map=null,routeLine=null,doneLine=null,me=null,startPin=null;
+function initMap(){
+  if(typeof L==="undefined"){$("map").innerHTML="<p class='err' style='padding:12px'>The map library did not load. Planning still works; use Download GPX.</p>";return}
+  map=L.map("map").setView([39.5,-98.35],4);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"&copy; OpenStreetMap"}).addTo(map);
+}
+initMap();
+
+/* ---------- state ---------- */
+let following=false, firstFix=false, route=null, routeStartedAt=null, origin=null, endPt=null, progress=0, passed=new Set(), visited=[], watchId=null,
+    lastFix=null, offCount=0, rerouting=false, lastReroute=0, stepIdx=0, spoken=-1, wake=null, planBudget=60;
+
+async function info(){
+  try{
+    const s=await api("/api/streets/status");
+    if(!s.ok){$("info").innerHTML="<span class='err'>Street data is not installed yet. Run the build on the Pi (see the install notes).</span>";return}
+    const n=s.states.reduce((a,x)=>a+x.tiles,0);
+    $("info").textContent=s.states.length+" states built ("+n+" tiles). Driven streets in catalog: "+s.driven_streets.toLocaleString()+(s.driven_updated?" (updated "+s.driven_updated.slice(0,10)+")":" (catalog not built yet, every street counts as new)");
+  }catch(e){$("info").innerHTML="<span class='err'>"+e.message+"</span>"}
+}
+info();
+if(main.cool!==undefined) $("cool").value=main.cool;
+if(main.rep!==undefined) $("rep").value=main.rep;
+if(main.allow!==undefined) $("allow").checked=!!main.allow;
+if(location.search.indexOf("load=1")>=0){
+  const sv=store.get("rps_route");
+  if(sv&&sv.route&&sv.route.points&&sv.route.points.length){
+    origin={lat:sv.start.lat,lon:sv.start.lon}; endPt=sv.end||null;
+    $("endmode").value=sv.mode==="point"?"point":(sv.mode||"round"); planBudget=sv.budget||60; $("budget").value=planBudget;
+    showRoute(sv.route); routeStartedAt=Date.now();
+    $("status").textContent="Loaded the route from the main planner. Press Start driving. If you leave the route it plans a new one from where you are.";
+  } else $("status").textContent="No route from the main planner found on this device. Plan one there first, or plan here.";
+}
+
+$("startmode").onchange=()=>{$("addrwrap").style.display=$("startmode").value==="addr"?"":"none"};
+$("endmode").onchange=()=>{$("endwrap").style.display=$("endmode").value==="point"?"":"none";saveMine()};
+["budget","cool","rep","allow"].forEach(k=>$(k).onchange=saveMine);
+
+function getPos(opts){return new Promise((res,rej)=>{if(!navigator.geolocation)return rej(new Error("This browser has no location access."));navigator.geolocation.getCurrentPosition(p=>res(p),e=>rej(new Error("Location unavailable: "+e.message)),Object.assign({enableHighAccuracy:true,timeout:20000,maximumAge:5000},opts||{}))})}
+async function geocode(q){const r=await api("/api/geocode?q="+encodeURIComponent(q));const x=(r.results||[])[0];if(!x)throw new Error("Could not find "+q);return {lat:x.lat,lon:x.lon,name:x.name||q}}
+
+function reqBody(start,end,minutes,endmode){
+  return {start,end,w:main.w||null,a:main.a||null,new_only:!!main.newOnly,visited_keys:visited,
+    opts:{budget_min:minutes,cooldown_days:parseFloat($("cool").value)||0,allow_driven:$("allow").checked,repeat_weight:parseFloat($("rep").value),time_factor:main.speed||1.15,dead_end_m:(main.dead??99999),end_mode:endmode}};
+}
+
+/* ---------- plan ---------- */
+$("go").onclick=async()=>{
+  saveMine(); $("go").disabled=true; $("status").textContent="Planning...";
+  try{
+    let st;
+    if($("startmode").value==="gps"){const p=await getPos();st={lat:p.coords.latitude,lon:p.coords.longitude,heading:(p.coords.heading!=null&&!isNaN(p.coords.heading)&&p.coords.speed>2)?p.coords.heading:null}}
+    else st=await geocode($("addr").value);
+    origin={lat:st.lat,lon:st.lon};
+    const em=$("endmode").value; endPt=null;
+    if(em==="point"){const e=await geocode($("endaddr").value);endPt={lat:e.lat,lon:e.lon}}
+    visited=[]; passed=new Set(); planBudget=parseFloat($("budget").value)||60;
+    const t0=performance.now();
+    const r=await api("/api/streets/plan",reqBody({lat:st.lat,lon:st.lon,heading:st.heading},endPt,planBudget,em));
+    showRoute(r); routeStartedAt=Date.now();
+    $("status").innerHTML="<span class='ok'>Planned in "+((performance.now()-t0)/1000).toFixed(1)+" s.</span>";
+  }catch(e){$("status").innerHTML="<span class='err'>"+e.message+"</span>"}
+  $("go").disabled=false;
+};
+
+function showRoute(r){
+  route=r; progress=0; stepIdx=0; spoken=-1;
+  const pts=r.points;
+  if(map){
+    if(routeLine)map.removeLayer(routeLine); if(doneLine)map.removeLayer(doneLine); if(startPin)map.removeLayer(startPin);
+    routeLine=L.polyline(pts,{color:"#1f5fe0",weight:5,opacity:.85}).addTo(map);
+    doneLine=L.polyline([],{color:"#888",weight:5,opacity:.8}).addTo(map);
+    startPin=L.circleMarker(pts[0],{radius:7,color:"#1d7a45",fillOpacity:1}).addTo(map);
+    map.fitBounds(routeLine.getBounds(),{padding:[20,20]});
+  }
+  const s=r.stats;
+  $("stats").innerHTML=[["Minutes",s.minutes],["Miles",(s.km/1.609).toFixed(1)],["New street mi",(s.new_km/1.609).toFixed(1)],["Connector mi",(s.connector_km/1.609).toFixed(1)],["Highway mi",(s.highway_km/1.609).toFixed(1)],["Est new cells (presence)",(s.est_new_cells==null?"n/a":Math.round(s.est_new_cells)+" ("+s.likely_new_cells+" likely, "+s.unseen_cells+" unseen)")],["Est new WiFi",s.est_new_wifi.toLocaleString()],["Est new BLE",(s.est_new_ble||0).toLocaleString()],["WiFi / min",s.est_wifi_per_min],["Value / min",s.value_per_min]].map(x=>"<div class='stat'><span class='sub'>"+x[0]+"</span><b>"+x[1]+"</b></div>").join("");
+  $("statscard").style.display="";
+  $("stepscard").style.display="";
+  $("steps").innerHTML=r.steps.map((x,i)=>"<li id='st"+i+"'>"+x.text+"</li>").join("");
+  $("gpx").disabled=false; $("drive").disabled=false;
+  updateNav();
+}
+
+$("gpx").onclick=()=>{
+  if(!route)return;
+  const esc=t=>String(t).replace(/&/g,"&amp;").replace(/</g,"&lt;");
+  let g='<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Wardrive Street Planner" xmlns="http://www.topografix.com/GPX/1/1">\n';
+  route.steps.forEach((x,i)=>{g+='<wpt lat="'+x.lat.toFixed(6)+'" lon="'+x.lon.toFixed(6)+'"><name>'+(i+1)+'. '+esc(x.text)+'</name></wpt>\n'});
+  g+='<trk><name>Wardrive streets route</name><trkseg>\n';
+  for(const p of route.points) g+='<trkpt lat="'+p[0].toFixed(6)+'" lon="'+p[1].toFixed(6)+'"/>\n';
+  g+='</trkseg></trk></gpx>\n';
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([g],{type:"application/gpx+xml"}));a.download="street-route.gpx";a.click();
+};
+
+/* ---------- driving ---------- */
+$("drive").onclick=async()=>{
+  if(!route||watchId!==null)return;
+  if(!navigator.geolocation){$("status").textContent="No location access in this browser.";return}
+  $("drivecard").style.display=""; $("nav").style.display="block";
+  try{if(navigator.wakeLock)wake=await navigator.wakeLock.request("screen")}catch(e){}
+  routeStartedAt=Date.now(); offCount=0; following=true; firstFix=true; $("follow").textContent="Show whole route";
+  document.body.classList.add("driving"); if(map) setTimeout(()=>map.invalidateSize(),50); window.scrollTo(0,0);
+  watchId=navigator.geolocation.watchPosition(onFix,e=>{$("dstatus").innerHTML="<span class='err'>Location: "+e.message+"</span>"},{enableHighAccuracy:true,maximumAge:1000,timeout:20000});
+  $("dstatus").textContent="Waiting for a GPS fix...";
+};
+$("stop").onclick=()=>{
+  if(watchId!==null)navigator.geolocation.clearWatch(watchId); watchId=null;
+  try{wake&&wake.release()}catch(e){} wake=null;
+  $("drivecard").style.display="none"; $("nav").style.display="none";
+  document.body.classList.remove("driving"); if(map){setTimeout(()=>{map.invalidateSize(); if(routeLine)map.fitBounds(routeLine.getBounds(),{padding:[20,20]})},50)}
+  if(me&&map){map.removeLayer(me);me=null}
+};
+$("reroute").onclick=()=>doReroute(true);
+$("follow").onclick=()=>{
+  following=!following;
+  if(following){$("follow").textContent="Show whole route"; if(map&&lastFix) map.setView([lastFix.la,lastFix.lo],Math.max(map.getZoom(),17))}
+  else{$("follow").textContent="Follow me"; if(map&&routeLine) map.fitBounds(routeLine.getBounds(),{padding:[20,20]})}
+};
+
+function speak(t){if(!$("voice").checked||!window.speechSynthesis)return;try{speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(t))}catch(e){}}
+
+function onFix(p){
+  const la=p.coords.latitude,lo=p.coords.longitude,acc=p.coords.accuracy||20;
+  let hd=p.coords.heading; if((hd==null||isNaN(hd))&&lastFix&&hav(lastFix.la,lastFix.lo,la,lo)>8) hd=brg(lastFix.la,lastFix.lo,la,lo);
+  lastFix={la,lo,hd:(hd==null||isNaN(hd))?(lastFix?lastFix.hd:null):hd,t:Date.now(),speed:p.coords.speed};
+  if(map){if(!me)me=L.circleMarker([la,lo],{radius:9,color:"#fff",weight:3,fillColor:"#d93025",fillOpacity:1}).addTo(map);else me.setLatLng([la,lo]);if(following){if(firstFix){map.setView([la,lo],17);firstFix=false}else map.panTo([la,lo],{animate:true})}}
+  const pts=route.points, lim=Math.max(40,acc*1.5);
+  // nearest route point in a window around progress (ahead preferred), so a route that doubles back is not confused
+  let best=-1,bd=1e12;
+  const from=Math.max(0,progress-15), to=Math.min(pts.length-1,progress+500);
+  for(let i=from;i<=to;i++){const d=hav(la,lo,pts[i][0],pts[i][1]);if(d<bd){bd=d;best=i}}
+  if(bd<=lim){
+    offCount=0;
+    if(best>progress){
+      for(let i=progress;i<=best;i++){const a=route.point_arc[i];if(!passed.has(a)){passed.add(a);const k=route.keys[a];if(k)visited.push(k)}}
+      progress=best;
+      if(doneLine)doneLine.setLatLngs(pts.slice(0,progress+1));
+    }
+  } else {
+    offCount++;
+    if(offCount>=3 && $("auto").checked) doReroute(false);
+  }
+  updateNav(bd);
+  const left=pts.length-1-progress;
+  if(left<8 && $("endmode").value!=="open"){ $("dstatus").innerHTML="<span class='ok'>Route finished.</span>" }
+}
+
+function updateNav(offd){
+  if(!route)return;
+  const steps=route.steps; const a=route.point_arc[Math.min(progress,route.point_arc.length-1)]||0;
+  let k=0; while(k<steps.length&&steps[k].arc<=a)k++;
+  // the step ahead is the first whose arc index is past the arc we are on
+  const nx=steps[Math.min(k,steps.length-1)];
+  if(!nx)return;
+  let dist="";
+  if(lastFix){dist=fmtD(hav(lastFix.la,lastFix.lo,nx.lat,nx.lon))}
+  $("navtext").textContent=(dist?dist+"  ":"")+nx.text;
+  const mins=routeStartedAt?((Date.now()-routeStartedAt)/60000):0;
+  $("navsub").textContent="Elapsed "+mins.toFixed(0)+" of "+planBudget+" min"+(offd>60?"  -  off route "+fmtD(offd):"");
+  if(k!==stepIdx){stepIdx=k}
+  document.querySelectorAll("#steps li").forEach((li,i)=>li.classList.toggle("cur",i===k));
+  if(lastFix&&spoken!==k){const d=hav(lastFix.la,lastFix.lo,nx.lat,nx.lon);if(d<350){spoken=k;speak(nx.text)}}
+}
+
+async function doReroute(manual){
+  if(rerouting||!lastFix)return;
+  if(!manual&&Date.now()-lastReroute<20000)return;
+  rerouting=true; lastReroute=Date.now();
+  $("dstatus").textContent="Rerouting from where you are...";
+  try{
+    const mins=Math.max(8,planBudget-((Date.now()-routeStartedAt)/60000));
+    const em=$("endmode").value;
+    const end=em==="round"?origin:(em==="point"?endPt:null);
+    const mode=em==="round"?"point":em;
+    const r=await api("/api/streets/plan",reqBody({lat:lastFix.la,lon:lastFix.lo,heading:lastFix.hd},end,mins,mode));
+    planBudget=planBudget; const keep=visited;
+    showRoute(r); visited=keep; progress=0; offCount=0; passed=new Set();
+    $("nav").style.display="block"; $("drivecard").style.display="";
+    $("dstatus").innerHTML="<span class='ok'>New route from your position ("+r.stats.minutes+" min).</span>";
+  }catch(e){$("dstatus").innerHTML="<span class='err'>Reroute failed: "+e.message+"</span>"}
+  rerouting=false;
+}
+</script>
+</body>
+</html>

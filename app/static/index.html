@@ -131,6 +131,23 @@ button.pick{display:block;width:100%;text-align:left;margin-top:6px;font-weight:
         </select></div>
     </div>
     <p class="note" id="hmodenote" style="margin-top:6px"></p>
+    <div class="grid2" style="margin-top:12px">
+      <div><label for="engine">Routing</label>
+        <select id="engine">
+          <option value="streets">Streets (real roads, one-ways, loops)</option>
+          <option value="cells">Cells (older planner)</option>
+        </select></div>
+      <div><label for="cool">Skip roads driven in the last (days)</label><input id="cool" type="number" min="0" max="365" step="1" value="14"></div>
+    </div>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="allowdriven"> Allow driven roads (they count at a reduced value instead of zero)</label>
+    <div style="margin-top:8px"><label for="deadend">Dead-end roads</label>
+      <select id="deadend">
+        <option value="99999">Skip all (never U-turn on a road)</option>
+        <option value="600">Skip those under about 600 m</option>
+        <option value="250">Skip only short stubs (under 250 m)</option>
+        <option value="0">Allow all dead ends</option>
+      </select></div>
+    <p class="note" id="streetnote" style="margin-top:6px"></p>
     <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="newonly"> New ground only (ignore every cell where you already have presence or coverage)</label>
     <div style="margin-top:12px">
       <label for="budget">Drive time budget: <b class="mono" id="budgetv">60 min</b></label>
@@ -195,6 +212,7 @@ button.pick{display:block;width:100%;text-align:left;margin-top:6px;font-weight:
       <button id="gpx" type="button">Download GPX</button>
       <button id="gpxcopy" type="button">Copy GPX text</button>
       <button id="legcopy" type="button">Copy stop list</button>
+      <button id="livebtn" type="button" disabled>Open live navigation (reroute)</button>
     </div>
     <p class="note" id="navmsg"></p>
     <div class="list" id="legs"></div>
@@ -330,12 +348,14 @@ function coverPair(a,b){
 /* ---------- settings ---------- */
 const WNAMES=[["pres","Cell presence",10],["wifi","New WiFi",4],["ble","New BLE",1],["xp","XP (captures, rescans)",2],["flip","Flips",1]];
 const AP=[["pass","Pass fraction",0.20,0.01],["capE","Capture rate, others' cells",0.30,0.01],["capM","Capture rate, your cells",0.10,0.01],["resc","Rescan rate of your APs",0.03,0.005],["ble","BLE per new WiFi",2.6,0.1],["cap","Max new WiFi per cell",3000,100],["wcr","Warroom credit rate (share of your scanned WiFi it counts; 0 = off)",0.35,0.01],["floorH","Floor, cells you hold",0.01,0.001],["floorO","Floor, other cells",0.05,0.005],["unk","New WiFi guess, unvisited cell (last resort)",1.5,0.1],["dfac","WiGLE density factor (0 = auto fit)",0,0.001],["nfrac","Neighbor fallback fraction",0.5,0.05],["nkm","Neighbor radius, km",6,1]];
+let STREET_START=null, streetRoute=null, streetPath=null, DRV=new Map(), STREETS_OK=false, STREETS_INFO=null, streetBusy=false;
 const saved=store.get("rp_settings")||{};
 const S={start:saved.start??-1,startRegion:saved.startRegion||null,region:saved.region||null,trip:saved.trip||"round",budget:saved.budget||60,speed:saved.speed||1.15,w:Object.assign({},...WNAMES.map(x=>({[x[0]]:x[2]})),saved.w||{}),hmode:saved.hmode||"balanced",newOnly:saved.newOnly??false,tiles:saved.tiles??true,stadiaKey:saved.stadiaKey||"",a:Object.assign({},...AP.map(x=>({[x[0]]:x[2]})),saved.a||{})};
 if(S.a.floorH===0.001) S.a.floorH=0.01; /* old saved default, replaced by the current one */
+S.engine=saved.engine||"streets"; S.cool=saved.cool??14; S.rep=saved.rep??0.7; S.allow=saved.allow??false; S.dead=saved.dead??99999;
 const persist=()=>store.set("rp_settings",S);
 
-const setStart=v=>{S.start=v;S.startRegion=REG?REG.id:null;persist()};
+const setStart=v=>{S.start=v;S.startRegion=REG?REG.id:null;STREET_START=null;persist()};
 
 
 /* ---------- heat (own WiGLE coverage, stored on the Pi) ---------- */
@@ -428,6 +448,24 @@ function computeValues(){
   densityNote(srcN,fac);
   recomputeVal();
 }
+function drvFactor(v){
+  if(!DRV.size) return 1;
+  const n=NODES[v], r=DRV.get(n[I]+","+n[J]); if(!r) return 1;
+  const rec=r[0], any=r[1], rp=S.rep;
+  return Math.max(0, S.allow ? 1-any*(1-rp) : 1-rec-(any-rec)*(1-rp));
+}
+async function loadDriven(){
+  DRV=new Map();
+  try{
+    if(!STREETS_OK||!NODES.length) {recomputeVal();draw();return}
+    let la0=99,la1=-99,lo0=999,lo1=-999;
+    for(const n of NODES){if(n[ST]>=3)continue;la0=Math.min(la0,n[LA]);la1=Math.max(la1,n[LA]);lo0=Math.min(lo0,n[LO]);lo1=Math.max(lo1,n[LO])}
+    const j=await api("/api/streets/driven_cells?s="+(la0-0.02)+"&w="+(lo0-0.02)+"&n="+(la1+0.02)+"&e="+(lo1+0.02)+"&cool="+(S.cool||0));
+    for(const r of (j.rows||[])) DRV.set(r[0]+","+r[1],[r[2],r[3]]);
+  }catch(e){}
+  try{recomputeVal();draw()}catch(e){}
+  const el=$("streetnote"); if(el&&DRV.size) el.dataset.drv=DRV.size; syncEngine();
+}
 function recomputeVal(){
   const w=S.w; maxVal=1e-6;
   for(let v=0;v<N;v++){
@@ -435,7 +473,7 @@ function recomputeVal(){
     const c=x=>Math.min(1.2,x);
     {const nn=NODES[v]; if(S.newOnly&&(nn[MY]>0||((heat.get(nn[I]+","+nn[J])||[0,0,0])[2]>0))){V.val[v]=0;continue}}
     const x=w.pres*V.pres[v]+w.wifi*c(V.nw[v]/scale.w)+w.ble*c(V.nb[v]/scale.b)+w.xp*c(V.xpx[v]/scale.x)+w.flip*V.flip[v];
-    V.val[v]=x; if(x>maxVal)maxVal=x;
+    const xx=x*drvFactor(v); V.val[v]=xx; if(xx>maxVal)maxVal=xx;
   }
 }
 
@@ -564,17 +602,19 @@ function draw(){
     ctx.globalAlpha=0.9; ctx.strokeStyle=col; ctx.lineWidth=(routeCov&&routeCov[v]>0?2.2:0.9)*px; ctx.strokeRect(x,y,w,h);
   }
   ctx.globalAlpha=1;
-  if(routePath){ctx.lineJoin="round";ctx.lineCap="round";ctx.strokeStyle=cssv("--bg");ctx.lineWidth=7*px;ctx.stroke(routePath);ctx.strokeStyle=C.route;ctx.lineWidth=4*px;ctx.stroke(routePath)}
+  if(routePath&&S.engine!=="streets"){ctx.lineJoin="round";ctx.lineCap="round";ctx.strokeStyle=cssv("--bg");ctx.lineWidth=7*px;ctx.stroke(routePath);ctx.strokeStyle=C.route;ctx.lineWidth=4*px;ctx.stroke(routePath)}
+  if(S.engine==="streets"&&streetPath){ctx.lineJoin="round";ctx.lineCap="round";ctx.strokeStyle=cssv("--bg");ctx.lineWidth=7*px;ctx.stroke(streetPath);ctx.strokeStyle=C.route;ctx.lineWidth=4*px;ctx.stroke(streetPath)}
   if(sel!==null){const n=NODES[sel];ctx.strokeStyle=C.ink;ctx.lineWidth=2.5*px;ctx.setLineDash([6*px,4*px]);ctx.strokeRect(n[J]*0.02*COS,-(n[I]+1)*0.02,w,h);ctx.setLineDash([])}
   ctx.setTransform(dpr,0,0,dpr,0,0);
   const sp=v=>[(NODES[v][LO]*COS-view.x)*view.k+cw/2,(-NODES[v][LA]-view.y)*view.k+ch/2];
   const mark=(v,txt,fill)=>{const [x,y]=sp(v);ctx.beginPath();ctx.arc(x,y,9,0,7);ctx.fillStyle=fill;ctx.fill();ctx.lineWidth=2;ctx.strokeStyle=cssv("--bg");ctx.stroke();ctx.fillStyle=cssv("--accent-ink");ctx.font="600 11px "+cssv("--font-body");ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText(txt,x,y+.5)};
-  const s=S.start; if(s>=0&&s<N){mark(s,"S",C.route); if(current&&current.seq.length>1){const e=current.seq[current.seq.length-1]; if(e!==s) mark(e,"E",C.ink)}}
+  const s=S.start; if(S.engine==="streets"&&streetRoute){const pts=streetRoute.points; const sp2=p=>[(p[1]*COS-view.x)*view.k+cw/2,(-p[0]-view.y)*view.k+ch/2]; const m2=(p,t,f)=>{const [x,y]=sp2(p);ctx.beginPath();ctx.arc(x,y,9,0,7);ctx.fillStyle=f;ctx.fill();ctx.lineWidth=2;ctx.strokeStyle=cssv("--bg");ctx.stroke();ctx.fillStyle=cssv("--accent-ink");ctx.font="600 11px "+cssv("--font-body");ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText(t,x,y+.5)}; m2(pts[0],"S",C.route); const e2=pts[pts.length-1]; if(hav(pts[0][0],pts[0][1],e2[0],e2[1])>0.05) m2(e2,"E",C.ink)}
+  else if(s>=0&&s<N){mark(s,"S",C.route); if(current&&current.seq.length>1){const e=current.seq[current.seq.length-1]; if(e!==s) mark(e,"E",C.ink)}}
   if(gps){const x=(gps.lo*COS-view.x)*view.k+cw/2,y=(-gps.la-view.y)*view.k+ch/2;ctx.beginPath();ctx.arc(x,y,6,0,7);ctx.fillStyle="#2f7bf0";ctx.fill();ctx.lineWidth=2;ctx.strokeStyle="#fff";ctx.stroke()}
 }
 function fitTo(lat0,lat1,lon0,lon1){
   const wx=(lon1-lon0)*COS,wy=lat1-lat0; const k=Math.min(cw/(wx*1.15||1),ch/(wy*1.15||1));
-  view.k=Math.max(200,Math.min(60000,k)); view.x=(lon0+lon1)/2*COS; view.y=-(lat0+lat1)/2; draw();
+  view.k=Math.max(200,Math.min(400000,k)); view.x=(lon0+lon1)/2*COS; view.y=-(lat0+lat1)/2; draw();
 }
 function fitRoute(){
   const s=new Set(current?current.seq:[S.start]); let la0=99,la1=-99,lo0=999,lo1=-999;
@@ -593,9 +633,9 @@ cv.addEventListener("pointermove",e=>{
 });
 const endPtr=e=>{if(ptrs.size===1&&moved<8&&e.type==="pointerup"){const r=cv.getBoundingClientRect();tap(e.clientX-r.left,e.clientY-r.top)}ptrs.delete(e.pointerId);lastPinch=0};
 cv.addEventListener("pointerup",endPtr);cv.addEventListener("pointercancel",endPtr);
-function zoomAt(cx,cy,f){const r=cv.getBoundingClientRect();const mx=view.x+(cx-r.left-cw/2)/view.k,my=view.y+(cy-r.top-ch/2)/view.k;view.k=Math.max(200,Math.min(60000,view.k*f));view.x=mx-(cx-r.left-cw/2)/view.k;view.y=my-(cy-r.top-ch/2)/view.k;draw()}
+function zoomAt(cx,cy,f){const r=cv.getBoundingClientRect();const mx=view.x+(cx-r.left-cw/2)/view.k,my=view.y+(cy-r.top-ch/2)/view.k;view.k=Math.max(200,Math.min(400000,view.k*f));view.x=mx-(cx-r.left-cw/2)/view.k;view.y=my-(cy-r.top-ch/2)/view.k;draw()}
 cv.addEventListener("wheel",e=>{e.preventDefault();zoomAt(e.clientX,e.clientY,e.deltaY<0?1.2:1/1.2)},{passive:false});
-$("zin").onclick=()=>{view.k=Math.min(60000,view.k*1.5);draw()};$("zout").onclick=()=>{view.k=Math.max(200,view.k/1.5);draw()};$("fit").onclick=fitRoute;
+$("zin").onclick=()=>{view.k=Math.min(400000,view.k*1.5);draw()};$("zout").onclick=()=>{view.k=Math.max(200,view.k/1.5);draw()};$("fit").onclick=fitRoute;
 $("tilebtn").setAttribute("aria-pressed",String(!!S.tiles));
 $("stadiakey").value=S.stadiaKey||"";
 $("stadiasave").onclick=()=>{S.stadiaKey=$("stadiakey").value.trim();persist();TILES.clear();tileErr=0;S.tiles=true;$("tilebtn").setAttribute("aria-pressed","true");$("tilenote").textContent=S.stadiaKey?"Key saved in this browser.":"Key cleared.";draw()};
@@ -615,7 +655,7 @@ function showCell(v){
    "<div class='note'>Per pass, est.: <b>"+fmt(V.nw[v])+"</b> new WiFi, <b>"+fmt(V.nb[v])+"</b> BLE, <b>"+fmt(V.xp[v])+"</b> XP, "+(V.pres[v]>0?"<b>"+Math.round(V.pres[v]*100)+"%</b> chance of new presence, ":"")+(n[ST]===1?"<b>"+Math.round(V.flip[v]*100)+"%</b> flip chance.":"")+"</div>"+
    ((n[ST]===2||n[CNT]<=0)?"<div class='note'>Unvisited cell, so this is an estimate "+["","from recent WiGLE density ("+fmt(dens.get(n[I]+","+n[J])||0)+" networks)","from nearby charted cells","from charted cells farther away","from the flat guess"][V.src[v]]+".</div>":"")+
    "<div class='row' style='margin-top:8px'><button type='button' id='setstart'>Start route here</button></div>";
-  $("setstart").onclick=()=>{setStart(v);refreshStartSelect();plan()};
+  $("setstart").onclick=()=>{setStart(v);START_PLACE=null;refreshStartSelect();updateDest();plan()};
 }
 
 
@@ -627,6 +667,13 @@ function refreshStartSelect(){
   if(gpsNode>=0&&gpsNode!==HOME&&gpsNode!==OFFICE) add(gpsNode,"My location");
   if(S.start>=0&&S.start<N&&![HOME,OFFICE,gpsNode].includes(S.start)) add(S.start,"Map cell "+NODES[S.start][I]+"/"+NODES[S.start][J]);
   if(S.start>=0) s.value=S.start;
+  if(S.engine==="streets"&&STREET_START){add("typed",STREET_START.name); s.value="typed"}
+}
+/* In Streets mode a typed or GPS start lives in STREET_START, not S.start. */
+function fromCell(){
+  if(S.engine!=="streets"||!STREET_START) return S.start;
+  if(!N) return -1;
+  const s=snapTo(STREET_START.lat,STREET_START.lon); return s.d<8?s.v:-1;
 }
 function syncTrip(){
   const t=$("trip"); t.querySelector("option[value=home]").disabled=HOME<0; t.querySelector("option[value=office]").disabled=OFFICE<0; t.querySelector("option[value=dest]").disabled=destNode<0;
@@ -646,7 +693,7 @@ function buildControls(){
   const ch=$("chips"); ch.innerHTML="";
   for(const m of [30,60,90,120]){const b=document.createElement("button");b.type="button";b.className="chip";b.textContent=m+" min";b.setAttribute("aria-pressed",S.budget===m);b.onclick=()=>{S.budget=m;$("budget").value=m;syncBudget();persist()};ch.appendChild(b)}
   $("budget").value=S.budget; $("trip").value=S.trip; $("speed").value=S.speed; syncBudget(); 
-  $("start").onchange=e=>{setStart(+e.target.value);plan()};
+  $("start").onchange=e=>{if(e.target.value==="typed")return;setStart(+e.target.value);START_PLACE=null;refreshStartSelect();updateDest();plan()};
   $("region").onchange=async e=>{try{await loadRegion(e.target.value);plan()}catch(err){$("status").innerHTML="<span class='err'>"+errText(err)+"</span>"}};
   $("trip").onchange=e=>{S.trip=e.target.value;persist();plan()};
   $("newonly").checked=!!S.newOnly; $("newonly").onchange=e=>{S.newOnly=e.target.checked;persist();recomputeVal();draw();plan()};
@@ -656,6 +703,12 @@ function buildControls(){
   $("budget").onchange=()=>plan();
   $("speed").onchange=e=>{S.speed=Math.max(0.8,Math.min(2,+e.target.value||1.15));persist();plan()};
   $("plan").onclick=plan;
+  $("engine").value=S.engine; $("cool").value=S.cool; $("allowdriven").checked=!!S.allow;
+  $("engine").onchange=e=>{S.engine=e.target.value;persist();syncEngine();refreshStartSelect();updateDest();draw()};
+  $("cool").onchange=e=>{S.cool=Math.max(0,Math.min(365,+e.target.value||0));persist();loadDriven()};
+  $("allowdriven").onchange=e=>{S.allow=e.target.checked;persist();loadDriven()};
+  $("deadend").value=String(S.dead??99999); $("deadend").onchange=e=>{S.dead=+e.target.value;persist()};
+  $("livebtn").onclick=()=>{location.href="/streets?load=1"};
   $("reset").onclick=()=>{S.w=Object.assign({},...WNAMES.map(x=>({[x[0]]:x[2]})));S.a=Object.assign({},...AP.map(x=>({[x[0]]:x[2]})));S.speed=1.15;persist();buildControls();computeValues();draw();plan()};
 }
 function syncHmode(){
@@ -678,7 +731,7 @@ $("densfile").onchange=async e=>{
 /* ---------- planning ---------- */
 let planning=false;
 const tick=()=>new Promise(r=>setTimeout(r,0));
-async function plan(){
+async function planCells(){
   if(planning||N===0||S.start<0||S.start>=N) return;
   if(S.trip==="dest"&&destNode<0){$("status").innerHTML="<span class='err'>Pick a destination that is inside this area, or build a route to it.</span>";return}
   if(S.trip==="dest"&&destNode===S.start){$("status").innerHTML="<span class='err'>Start and destination are the same place, so there is nothing to plan. Press Clear next to Destination, or set Trip to Round trip.</span>";return}
@@ -696,6 +749,72 @@ async function plan(){
     $("status").textContent="Planned "+current.mins.toFixed(0)+" min of driving, "+current.cells+" cells touched.";
   }catch(e){console.error(e);$("status").innerHTML="<span class='err'>Planning failed: "+errText(e)+"</span>"}
   finally{planning=false;$("plan").disabled=false}
+}
+
+/* ---------- street engine ---------- */
+function plan(e){
+  if(S.engine!=="streets") return planCells();
+  if(e&&e.type==="click") return planStreets();
+  if(streetRoute) $("status").textContent="Settings changed. Press Plan route to update the street route.";
+}
+function streetStartPoint(){
+  if(STREET_START) return STREET_START;
+  if(S.start>=0&&S.start<N) return {lat:NODES[S.start][LA],lon:NODES[S.start][LO],name:nodeName(S.start)};
+  return null;
+}
+async function planStreets(){
+  if(streetBusy) return;
+  const st=streetStartPoint();
+  if(!st){$("status").innerHTML="<span class='err'>Search a start address or press Use my location first.</span>";return}
+  let mode="round", end=null;
+  if(S.trip==="open") mode="open";
+  else if(S.trip==="home"&&HOME>=0){mode="point";end={lat:NODES[HOME][LA],lon:NODES[HOME][LO]}}
+  else if(S.trip==="office"&&OFFICE>=0){mode="point";end={lat:NODES[OFFICE][LA],lon:NODES[OFFICE][LO]}}
+  else if(S.trip==="dest"&&DEST){mode="point";end={lat:DEST.lat,lon:DEST.lon}}
+  streetBusy=true; $("plan").disabled=true; $("status").textContent="Planning "+S.budget+" minutes on real streets...";
+  try{
+    const t0=performance.now();
+    const body={start:{lat:st.lat,lon:st.lon},end,w:S.w,a:S.a,new_only:!!S.newOnly,opts:{budget_min:S.budget,cooldown_days:S.cool||0,allow_driven:!!S.allow,dead_end_m:(S.dead??99999),repeat_weight:S.rep,time_factor:S.speed,roads:S.hmode,end_mode:mode}};
+    const r=await api("/api/streets/plan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    showStreetRoute(r,st,end,mode);
+    $("status").textContent="Planned "+r.stats.minutes+" min of driving in "+((performance.now()-t0)/1000).toFixed(1)+" s.";
+  }catch(e){console.error(e);$("status").innerHTML="<span class='err'>"+errText(e)+"</span>"}
+  finally{streetBusy=false;$("plan").disabled=false}
+}
+function showStreetRoute(r,st,end,mode){
+  streetRoute=r; streetPath=new Path2D(); let la0=99,la1=-99,lo0=999,lo1=-999;
+  r.points.forEach((p,i)=>{const x=p[1]*COS,y=-p[0]; if(i===0)streetPath.moveTo(x,y); else streetPath.lineTo(x,y); la0=Math.min(la0,p[0]);la1=Math.max(la1,p[0]);lo0=Math.min(lo0,p[1]);lo1=Math.max(lo1,p[1])});
+  fitTo(la0-0.004,la1+0.004,lo0-0.004,lo1+0.004);
+  const c=r.stats, mi=x=>(x*0.621).toFixed(1);
+  $("tiles").innerHTML=[[c.minutes,"min driving"],[(c.est_new_cells==null?"n/a":Math.round(c.est_new_cells)+" ("+c.likely_new_cells+" likely, "+c.unseen_cells+" unseen)"),"est. new cells (presence)"],[fmt(c.est_new_wifi),"est. new WiFi"],[fmt(c.est_new_ble),"est. new BLE"],[c.est_wifi_per_min,"est. WiFi per minute"],[mi(c.new_km),"miles of undriven streets"],[mi(c.driven_again_km),"miles on streets driven before"],[mi(c.connector_km),"miles of connectors (no value)"],[mi(c.highway_km),"highway miles"],[mi(c.km),"miles total"]].map(x=>"<div class='tile'><b>"+x[0]+"</b><span>"+x[1]+"</span></div>").join("");
+  $("gaintable").innerHTML="<tr><td>Street mode plans one time budget at a time. Change Drive time budget and press Plan route to compare.</td></tr>"; $("gainnote").textContent="";
+  $("targets").innerHTML="<p class='note'>Street mode values each street by the cell it is in, using the same weights as the cell planner.</p>";
+  $("stoplist").innerHTML="<p class='note'>Street mode has no separate stops: the route is one continuous drive. Turn by turn directions are under Navigation.</p>";
+  legs=[]; $("legs").innerHTML=r.steps.map((x,i)=>"<div class='item'><div class='grow'><b>"+(i+1)+".</b> "+x.text.replace(/</g,"&lt;")+"</div></div>").join("");
+  const esc=t=>String(t).replace(/&/g,"&amp;").replace(/</g,"&lt;");
+  let g='<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Wardrive Route Planner" xmlns="http://www.topografix.com/GPX/1/1">\n';
+  r.steps.forEach((x,i)=>{g+='<wpt lat="'+x.lat.toFixed(6)+'" lon="'+x.lon.toFixed(6)+'"><name>'+(i+1)+'. '+esc(x.text)+'</name></wpt>\n'});
+  g+='<trk><name>Wardrive streets '+S.budget+' min</name><trkseg>\n';
+  for(const p of r.points) g+='<trkpt lat="'+p[0].toFixed(6)+'" lon="'+p[1].toFixed(6)+'"/>\n';
+  g+='</trkseg></trk></gpx>\n'; gpxText=g;
+  $("livebtn").disabled=false;
+  try{localStorage.setItem("rps_route",JSON.stringify({route:r,start:{lat:st.lat,lon:st.lon},end,mode,budget:S.budget,at:Date.now()}))}catch(e){}
+  $("navmsg").textContent="Street route ready. Download GPX for OsmAnd, or open live navigation.";
+  draw();
+}
+function syncEngine(){
+  const e=$("engine"); if(!e) return;
+  e.value=S.engine; $("cool").value=S.cool; $("allowdriven").checked=!!S.allow;
+  const n=$("streetnote"); if(!n) return;
+  if(!STREETS_OK){n.textContent="Street data is not available on this server yet, so only the cell planner works."; return}
+  const i=STREETS_INFO||{states:[],driven_streets:0};
+  n.textContent=(S.engine==="streets"?"Street mode: real roads, one-ways and loops. The Roads setting above steers street plans too: Local favors neighborhood streets and avoids highways, Balanced is a middle setting, Transit changes almost nothing and keeps highways open. Street plans on Local or Balanced can take up to a minute. ":"Cell planner: hops between cells. ")
+    +i.states.length+" states of street data. "+(i.driven_streets?"Driven roads are skipped for "+(S.cool||0)+" days"+(DRV.size?" (affects "+DRV.size+" cells in this area).":"."):"No driven-road catalog yet, so every street counts as undriven.");
+}
+async function initStreets(){
+  try{STREETS_INFO=await api("/api/streets/status"); STREETS_OK=!!STREETS_INFO.ok}catch(e){STREETS_OK=false}
+  const o=$("engine").querySelector("option[value=streets]"); if(!STREETS_OK){o.disabled=true; S.engine="cells"}
+  syncEngine();
 }
 function buildRoutePath(){
   routePath=new Path2D(); routeCov=current.covFrac; let first=true;
@@ -775,7 +894,7 @@ function renderLegs(){
   g+='</trkseg></trk></gpx>\n'; gpxText=g;
 }
 
-const gpxName=()=>"wardrive_"+(REG?REG.id:"route")+"_"+S.budget+"min.gpx";
+const gpxName=()=>S.engine==="streets"?"wardrive_streets_"+S.budget+"min.gpx":"wardrive_"+(REG?REG.id:"route")+"_"+S.budget+"min.gpx";
 $("gpxcopy").onclick=async()=>{try{await navigator.clipboard.writeText(gpxText);$("navmsg").textContent="GPX text copied."}catch(e){$("navmsg").textContent="Copy was blocked here. Use Download GPX."}};
 $("legcopy").onclick=async()=>{const t=legs.map((l,i)=>"Stop "+(i+1)+": "+NODES[l.to][LA].toFixed(5)+","+NODES[l.to][LO].toFixed(5)).join("\n");try{await navigator.clipboard.writeText(t);$("navmsg").textContent="Stop list copied."}catch(e){$("navmsg").textContent="Copy was blocked here."}};
 $("gpx").onclick=()=>{
@@ -815,7 +934,7 @@ async function loadRegion(id){
   {const g=gps?snapTo(gps.la,gps.lo):null; gpsNode=(g&&g.d<5)?g.v:-1}
   S.startRegion=id; persist();
   $("asof").textContent="Warroom data as of "+pack.asof+". Refreshes every 5 minutes on the Pi.";
-  fillRegionSelect(); updateDest(); refreshStartSelect(); syncTrip(); computeValues(); fitAll(); draw();
+  fillRegionSelect(); updateDest(); refreshStartSelect(); syncTrip(); computeValues(); fitAll(); draw(); loadDriven();
 }
 $("refresh").onclick=async()=>{try{await loadRegion(REG.id);await loadHeat();await loadDensity();computeValues();plan()}catch(e){$("status").innerHTML="<span class='err'>"+errText(e)+"</span>"}};
 function snapTo(la,lo){let b=-1,bd=1e9;for(let v=0;v<N;v++){const n=NODES[v]; if(n[ST]>=3&&!["A","B","Home","Office"].includes(n[NM]))continue; const d=hav(la,lo,n[LA],n[LO]); if(d<bd){bd=d;b=v}}return {v:b,d:bd}}
@@ -834,6 +953,7 @@ function searchBox(inp,btn,res,onpick){
 }
 const afterAt=p=>async b=>{await loadRegion(b.id); const s=snapTo(p.lat,p.lon); gpsNode=s.v; setStart(s.v); refreshStartSelect(); updateDest(); plan()};
 async function goStart(p){
+  if(S.engine==="streets"){START_PLACE=p;STREET_START={lat:p.lat,lon:p.lon,name:p.name};$("status").textContent="Start set to "+p.name+". Planning...";refreshStartSelect();updateDest();return planStreets()}
   START_PLACE=p; $("status").textContent="Finding road data for "+p.name+"...";
   try{const c=await locate(p.lat,p.lon);
     if(!c.best){showBuildOffer(p.lat,p.lon,p.name);$("status").textContent=p.name+" is outside the saved areas.";return}
@@ -849,7 +969,7 @@ async function setDest(p){
     if(sl){const [a,b]=await Promise.all([locate(sl[0],sl[1]),locate(p.lat,p.lon)]); const ids=new Set(b.covered.map(x=>x.id)); common=a.covered.filter(x=>ids.has(x.id))}
     if(common.length&&!common.some(x=>REG&&x.id===REG.id)){await loadRegion(common[0].id)}
     updateDest();
-    if(destNode>=0){S.trip="dest";persist();syncTrip();const d=rt[S.start*N+destNode]*S.speed/60;S.budget=Math.min(600,Math.max(S.budget,Math.ceil(d/5)*5+30));$("budget").value=S.budget;syncBudget();plan()}
+    if(destNode>=0){S.trip="dest";persist();syncTrip();const c=fromCell(),d=c>=0?rt[c*N+destNode]*S.speed/60:NaN;if(isFinite(d))S.budget=Math.min(600,Math.max(S.budget,Math.ceil(d/5)*5+30));$("budget").value=S.budget;syncBudget();plan()}
     else $("status").textContent=p.name+" is not covered yet. Build a route to it below."
   }catch(e){$("status").innerHTML="<span class='err'>"+errText(e)+"</span>"}
 }
@@ -858,7 +978,7 @@ function updateDest(){
   if(!DEST||N===0){destNode=-1;box.textContent="";syncTrip();return}
   const s=snapTo(DEST.lat,DEST.lon); destNode=s.d<8?s.v:-1; syncTrip();
   if(destNode>=0){
-    const d=S.start>=0&&S.start<N?rt[S.start*N+destNode]*S.speed/60:NaN;
+    const c=fromCell(),d=c>=0&&c<N?rt[c*N+destNode]*S.speed/60:NaN;
     box.innerHTML="Destination: <b>"+DEST.name+"</b>"+(isFinite(d)?". Direct drive about <b>"+Math.round(d)+" min</b>. Choose \"One way, end at destination\" in Trip and set the budget above that.":".");
     if(isFinite(d)) for(const x of [30,60,120]){const b=document.createElement("button");b.type="button";b.className="chip";b.textContent="direct +"+x;b.onclick=()=>{S.trip="dest";S.budget=Math.min(600,Math.ceil(d/5)*5+x);$("budget").value=S.budget;syncTrip();syncBudget();persist();plan()};c2.appendChild(b)}
   }else{
@@ -880,6 +1000,7 @@ $("gps").onclick=()=>{
 };
 async function useLocation(la,lo,auto){
   gps={la,lo}; START_PLACE=null;
+  if(S.engine==="streets"){if(auto)return; STREET_START={lat:la,lon:lo,name:"My location"};refreshStartSelect();updateDest();draw();return planStreets()}
   try{
     const c=await locate(la,lo);
     if(!c.best){
@@ -928,8 +1049,8 @@ async function boot(){
   new MutationObserver(draw).observe(document.documentElement,{attributes:true,attributeFilter:["data-theme"]});
   try{
     const r=await api("/api/regions"); REGIONS=r.regions; try{fillRegionSelect()}catch(e){}
-    await loadHeat(); await loadDensity();
-    if(!REGIONS.length){$("status").textContent="No road data on the Pi yet. Add an area below.";return}
+    await loadHeat(); await loadDensity(); await initStreets();
+    if(!REGIONS.length){$("status").textContent=STREETS_OK?"Search a start address or press Use my location, then Plan route.":"No road data on the Pi yet. Add an area below."; if(STREETS_OK) autoLocate(); return}
     await loadRegion(REGIONS.find(x=>x.id===S.region)?S.region:REGIONS[0].id);
     plan();
     if(r.build&&r.build.running) pollBuild(null);
@@ -937,6 +1058,7 @@ async function boot(){
   }catch(e){$("status").innerHTML="<span class='err'>"+errText(e)+"</span>"}
 }
 
+{const _lc=$("legcopy").onclick; $("legcopy").onclick=async()=>{ if(S.engine==="streets"&&streetRoute){const t=streetRoute.steps.map((x,i)=>(i+1)+". "+x.text).join("\n");try{await navigator.clipboard.writeText(t);$("navmsg").textContent="Directions copied."}catch(e){$("navmsg").textContent="Copy was blocked here."}} else return _lc(); }}
 boot();
 </script>
 </body>
